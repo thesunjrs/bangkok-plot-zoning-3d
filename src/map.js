@@ -1,11 +1,53 @@
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { BANGKOK_CENTER } from './geometry.js';
+import {
+  BANGKOK_CENTER,
+  getSamplePlot,
+  projectToLocalMeters,
+  polygonArea,
+  hasSelfIntersection,
+} from './calc.js';
+
+export { getSamplePlot, projectToLocalMeters, polygonArea, hasSelfIntersection };
+
+const PLOT_STYLE_NORMAL = {
+  color: '#1d4e89',
+  weight: 2.5,
+  dashArray: null,
+  fillColor: '#1d4e89',
+  fillOpacity: 0.22,
+};
+
+const PLOT_STYLE_SELF_INTERSECTING = {
+  color: '#c2410c',
+  weight: 2.5,
+  dashArray: '6 5',
+  fillColor: '#dc2626',
+  fillOpacity: 0.16,
+};
+
+const DRAFT_STYLE = {
+  color: '#1d4e89',
+  weight: 2,
+  dashArray: '6 5',
+};
+
+const ENVELOPE_STYLE = {
+  color: '#b05a3a',
+  weight: 1.75,
+  dashArray: '5 4',
+  fill: false,
+  interactive: false,
+};
 
 /**
  * Creates and manages the interactive Leaflet plot drawing / editing map.
+ * Only emits raw plot vertex changes and displays externally computed geometry.
  */
-export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onHint }) {
+export function createMapView(
+  containerEl,
+  { onPlotChange, onDrawModeChange, onHint } = {},
+) {
   const map = L.map(containerEl, {
     center: [BANGKOK_CENTER.lat, BANGKOK_CENTER.lng],
     zoom: 18,
@@ -21,31 +63,13 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
   }).addTo(map);
 
   const markerLayer = L.layerGroup().addTo(map);
-
-  const plotPolygon = L.polygon([], {
-    color: '#1d4e89',
-    weight: 2.5,
-    fillColor: '#1d4e89',
-    fillOpacity: 0.22,
-  }).addTo(map);
-
-  const draftPolyline = L.polyline([], {
-    color: '#1d4e89',
-    weight: 2,
-    dashArray: '6 5',
-  }).addTo(map);
-
-  const envelopePolygon = L.polygon([], {
-    color: '#b05a3a',
-    weight: 1.75,
-    dashArray: '5 4',
-    fill: false,
-    interactive: false,
-  }).addTo(map);
+  const plotPolygon = L.polygon([], { ...PLOT_STYLE_NORMAL }).addTo(map);
+  const draftPolyline = L.polyline([], { ...DRAFT_STYLE }).addTo(map);
+  const envelopePolygon = L.polygon([], { ...ENVELOPE_STYLE }).addTo(map);
 
   let points = [];
   let isDrawing = false;
-  let markers = [];
+  let isSelfIntersecting = false;
 
   const vertexIcon = L.divIcon({
     className: 'plot-vertex-icon',
@@ -54,8 +78,22 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
     iconAnchor: [7, 7],
   });
 
+  function emitHint(message, level = 'normal') {
+    if (typeof onHint === 'function') {
+      onHint(message, level);
+    }
+  }
+
   function emitChange() {
-    onPlotChange(points.map((p) => ({ lat: p.lat, lng: p.lng })));
+    if (typeof onPlotChange === 'function') {
+      onPlotChange(points.map((p) => ({ lat: p.lat, lng: p.lng })));
+    }
+  }
+
+  function applyPlotStyle() {
+    plotPolygon.setStyle(
+      isSelfIntersecting ? PLOT_STYLE_SELF_INTERSECTING : PLOT_STYLE_NORMAL,
+    );
   }
 
   function updateShapesOnly() {
@@ -71,7 +109,7 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
 
   function rebuildMarkers() {
     markerLayer.clearLayers();
-    markers = points.map((pt, index) => {
+    points.forEach((pt, index) => {
       const marker = L.marker([pt.lat, pt.lng], {
         icon: vertexIcon,
         draggable: true,
@@ -89,16 +127,27 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
         L.DomEvent.stopPropagation(evt);
         L.DomEvent.preventDefault(evt);
         if (!isDrawing && points.length <= 3) {
-          onHint('Minimum 3 points required for a plot polygon.', 'warning');
+          emitHint('Minimum 3 points required for a plot polygon.', 'warning');
           return;
         }
         points.splice(index, 1);
         renderAll();
         emitChange();
-        if (points.length < 3 && points.length > 0) {
-          onHint(`Added ${points.length} point${points.length === 1 ? '' : 's'}. Minimum 3 points needed.`, 'drawing');
+        if (points.length === 0) {
+          envelopePolygon.setLatLngs([]);
+          setPlotStyle({ selfIntersecting: false });
+          emitHint('All points removed. Click "Draw new plot" or "Reset sample".', 'normal');
+        } else if (points.length < 3) {
+          setPlotStyle({ selfIntersecting: false });
+          emitHint(
+            `Added ${points.length} point${points.length === 1 ? '' : 's'}. Minimum 3 points needed.`,
+            'drawing',
+          );
         } else if (!isDrawing) {
-          onHint('Drag markers to edit plot. Right-click a marker to delete (min 3 points).', 'normal');
+          emitHint(
+            'Drag markers to edit plot. Right-click a marker to delete (min 3 points).',
+            'normal',
+          );
         }
       });
 
@@ -109,7 +158,6 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
       });
 
       marker.addTo(markerLayer);
-      return marker;
     });
   }
 
@@ -118,31 +166,39 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
     rebuildMarkers();
   }
 
-  map.on('click', (evt) => {
+  function handleMapClick(evt) {
     if (!isDrawing) return;
     points.push({ lat: evt.latlng.lat, lng: evt.latlng.lng });
     renderAll();
     emitChange();
     if (points.length < 3) {
       const remaining = 3 - points.length;
-      onHint(
+      emitHint(
         `Draw mode active: ${points.length} point${points.length === 1 ? '' : 's'} placed. Click to add ${remaining} more (min 3 points).`,
         'drawing',
       );
     } else {
-      onHint(
+      emitHint(
         `Draw mode active (${points.length} points). Click to add more, drag to adjust, or click "Finish drawing".`,
         'drawing',
       );
     }
-  });
+  }
 
-  // Disable browser context menu on map container so right-clicking markers feels native
-  containerEl.addEventListener('contextmenu', (evt) => {
-    if (evt.target.closest('.plot-vertex-icon')) {
+  // Disable browser context menu on vertex markers so right-click deletion feels native.
+  function handleContextMenu(evt) {
+    if (evt.target && evt.target.closest('.plot-vertex-icon')) {
       evt.preventDefault();
     }
-  });
+  }
+
+  map.on('click', handleMapClick);
+  containerEl.addEventListener('contextmenu', handleContextMenu);
+
+  function setPlotStyle({ selfIntersecting = false } = {}) {
+    isSelfIntersecting = Boolean(selfIntersecting);
+    applyPlotStyle();
+  }
 
   function setDrawingMode(active, { resetPoints = false } = {}) {
     isDrawing = Boolean(active);
@@ -150,35 +206,44 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
     if (resetPoints) {
       points = [];
       envelopePolygon.setLatLngs([]);
+      setPlotStyle({ selfIntersecting: false });
       renderAll();
       emitChange();
     }
-    onDrawModeChange(isDrawing);
+    if (typeof onDrawModeChange === 'function') {
+      onDrawModeChange(isDrawing);
+    }
     if (isDrawing) {
       if (points.length < 3) {
-        onHint(
+        emitHint(
           'Draw mode active: click the map to add vertices (minimum 3 points).',
           'drawing',
         );
       } else {
-        onHint(
+        emitHint(
           `Draw mode active (${points.length} points). Click to add more or click "Finish drawing".`,
           'drawing',
         );
       }
+    } else if (points.length > 0 && points.length < 3) {
+      emitHint(
+        'Minimum 3 points required to calculate zoning. Click "Draw new plot" to continue.',
+        'warning',
+      );
+    } else if (points.length === 0) {
+      emitHint('No plot yet. Click "Draw new plot" or "Reset sample".', 'normal');
     } else {
-      if (points.length > 0 && points.length < 3) {
-        onHint('Minimum 3 points required to calculate zoning. Click "Draw new plot" to continue.', 'warning');
-      } else if (points.length === 0) {
-        onHint('No plot yet. Click "Draw new plot" or "Reset sample".', 'normal');
-      } else {
-        onHint('Drag markers to edit plot. Right-click a marker to delete (min 3 points).', 'normal');
-      }
+      emitHint(
+        'Drag markers to edit plot. Right-click a marker to delete (min 3 points).',
+        'normal',
+      );
     }
   }
 
   function setPoints(newPoints, { fit = false } = {}) {
-    points = newPoints.map((p) => ({ lat: p.lat, lng: p.lng }));
+    points = Array.isArray(newPoints)
+      ? newPoints.map((p) => ({ lat: p.lat, lng: p.lng }))
+      : [];
     renderAll();
     if (fit && points.length >= 2) {
       const bounds = L.latLngBounds(points.map((p) => [p.lat, p.lng]));
@@ -191,23 +256,32 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
     points.pop();
     renderAll();
     emitChange();
-    if (points.length < 3 && points.length > 0) {
-      onHint(`${points.length} point${points.length === 1 ? '' : 's'} remaining. Minimum 3 points needed.`, 'warning');
-    } else if (points.length === 0) {
+    if (points.length === 0) {
       envelopePolygon.setLatLngs([]);
-      onHint('All points removed. Click "Draw new plot" or "Reset sample".', 'normal');
+      setPlotStyle({ selfIntersecting: false });
+      emitHint('All points removed. Click "Draw new plot" or "Reset sample".', 'normal');
+    } else if (points.length < 3) {
+      setPlotStyle({ selfIntersecting: false });
+      emitHint(
+        `${points.length} point${points.length === 1 ? '' : 's'} remaining. Minimum 3 points needed.`,
+        'warning',
+      );
     } else {
-      onHint('Last point removed. Drag markers to edit or right-click to delete.', 'normal');
+      emitHint('Last point removed. Drag markers to edit or right-click to delete.', 'normal');
     }
   }
 
   function clear() {
     points = [];
     envelopePolygon.setLatLngs([]);
+    setPlotStyle({ selfIntersecting: false });
     setDrawingMode(false);
     renderAll();
     emitChange();
-    onHint('Plot cleared. Click "Draw new plot" to add at least 3 points or "Reset sample".', 'normal');
+    emitHint(
+      'Plot cleared. Click "Draw new plot" to add at least 3 points or "Reset sample".',
+      'normal',
+    );
   }
 
   function setEnvelope(envelopeLatLngs) {
@@ -222,7 +296,6 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
     map.invalidateSize();
   }
 
-  // Ensure crisp layout after initial paint
   const resizeObserver = new ResizeObserver(() => {
     map.invalidateSize({ animate: false });
   });
@@ -235,9 +308,13 @@ export function createMapView(containerEl, { onPlotChange, onDrawModeChange, onH
     undoPoint,
     clear,
     setEnvelope,
+    setPlotStyle,
     invalidateSize,
     destroy: () => {
       resizeObserver.disconnect();
+      map.off('click', handleMapClick);
+      containerEl.removeEventListener('contextmenu', handleContextMenu);
+      markerLayer.clearLayers();
       map.remove();
     },
   };

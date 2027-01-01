@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import {
-  computeCentroid2D,
-  ensureCCW,
-  getBounds2D,
-  scalePolygon,
-} from './geometry.js';
+import { ensureCCW, getBounds2D } from './calc.js';
+
+const BASE_Y = 0.04;
+const PLOT_OUTLINE_COLOR = 0x1d4e89;
+const PLOT_FILL_COLOR = 0xdce7f4;
+const PLOT_INVALID_OUTLINE_COLOR = 0xdc2626;
+const PLOT_INVALID_FILL_COLOR = 0xf5d0d0;
+const ENVELOPE_OUTLINE_COLOR = 0xb05a3a;
 
 /**
  * Deterministic PRNG (Mulberry32) so surrounding grey context buildings
@@ -20,6 +22,35 @@ function mulberry32(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/**
+ * Keep only finite 2D points and drop consecutive duplicates so Three.js
+ * Shape / BufferGeometry / LineDashedMaterial never receive NaN or zero-length segments.
+ */
+function sanitizeRing(points) {
+  if (!Array.isArray(points)) return [];
+  const out = [];
+  for (const p of points) {
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    const prev = out[out.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) > 1e-6) {
+      out.push(p);
+    }
+  }
+  if (out.length >= 2) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (Math.hypot(first.x - last.x, first.y - last.y) <= 1e-6) {
+      out.pop();
+    }
+  }
+  return out;
+}
+
+function safeRoadWidth(roadWidth) {
+  const n = Number(roadWidth);
+  return Number.isFinite(n) && n > 0 ? Math.max(2, n) : 2;
 }
 
 /**
@@ -39,21 +70,31 @@ function createShapeFromPoints(points) {
 }
 
 /**
- * Dispose all geometries and materials inside a group recursively.
+ * Dispose all unique geometries and materials inside a group recursively.
  */
 function disposeGroup(group) {
+  const disposedGeometries = new Set();
+  const disposedMaterials = new Set();
+
   while (group.children.length > 0) {
     const child = group.children[0];
     group.remove(child);
     child.traverse((obj) => {
-      if (obj.geometry && typeof obj.geometry.dispose === 'function') {
-        obj.geometry.dispose();
+      if (obj.geometry && !disposedGeometries.has(obj.geometry)) {
+        disposedGeometries.add(obj.geometry);
+        if (typeof obj.geometry.dispose === 'function') {
+          obj.geometry.dispose();
+        }
       }
       if (obj.material) {
-        if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => m && typeof m.dispose === 'function' && m.dispose());
-        } else if (typeof obj.material.dispose === 'function') {
-          obj.material.dispose();
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const mat of materials) {
+          if (mat && !disposedMaterials.has(mat)) {
+            disposedMaterials.add(mat);
+            if (typeof mat.dispose === 'function') {
+              mat.dispose();
+            }
+          }
         }
       }
     });
@@ -153,7 +194,8 @@ export function createScene3D(containerEl) {
     const northEdgeZ = -plotBounds.maxY; // north edge in Three.js -Z
     const westEdgeX = plotBounds.minX;
     const eastEdgeX = plotBounds.maxX;
-    const roadFarZ = southEdgeZ + Math.max(4, roadWidth);
+    const roadW = safeRoadWidth(roadWidth);
+    const roadFarZ = southEdgeZ + Math.max(4, roadW);
 
     // 10 deterministic surrounding context boxes arranged around the plot
     const slots = [
@@ -195,8 +237,9 @@ export function createScene3D(containerEl) {
 
   function addRoadStrip(group, plotBounds, roadWidth) {
     const southEdgeZ = -plotBounds.minY; // local minY -> world +Z front edge
-    const safeRoadW = Math.max(2, roadWidth);
-    const roadLength = Math.max(plotBounds.width * 3.4, 150);
+    const safeRoadW = safeRoadWidth(roadWidth);
+    const safePlotW = Number.isFinite(plotBounds.width) && plotBounds.width > 0 ? plotBounds.width : 0;
+    const roadLength = Math.min(Math.max(safePlotW * 3.4, 150), 800);
     const centerX = (plotBounds.minX + plotBounds.maxX) / 2;
     const roadCenterZ = southEdgeZ + safeRoadW / 2;
 
@@ -229,24 +272,27 @@ export function createScene3D(containerEl) {
     southCurb.receiveShadow = true;
     group.add(southCurb);
 
-    // Dashed centerline markings
-    const dashLen = 3.2;
-    const gapLen = 3.0;
-    const dashMat = new THREE.MeshBasicMaterial({ color: 0xebeff4 });
-    const startX = centerX - roadLength / 2 + 2;
-    const endX = centerX + roadLength / 2 - 2;
-    for (let x = startX; x < endX; x += dashLen + gapLen) {
+    // Dashed centerline markings (single shared geometry & material)
+    if (safeRoadW >= 3) {
+      const dashLen = 3.2;
+      const gapLen = 3.0;
       const dashGeo = new THREE.PlaneGeometry(dashLen, 0.22);
-      const dash = new THREE.Mesh(dashGeo, dashMat);
-      dash.rotation.x = -Math.PI / 2;
-      dash.position.set(x + dashLen / 2, 0.025, roadCenterZ);
-      group.add(dash);
+      const dashMat = new THREE.MeshBasicMaterial({ color: 0xebeff4 });
+      const startX = centerX - roadLength / 2 + 2;
+      const endX = centerX + roadLength / 2 - 2;
+      for (let x = startX; x + dashLen <= endX; x += dashLen + gapLen) {
+        const dash = new THREE.Mesh(dashGeo, dashMat);
+        dash.rotation.x = -Math.PI / 2;
+        dash.position.set(x + dashLen / 2, 0.025, roadCenterZ);
+        group.add(dash);
+      }
     }
   }
 
   function addPolygonOutline(group, points, yLevel, color, { dashed = false } = {}) {
-    if (!points || points.length < 3) return;
-    const ccw = ensureCCW(points);
+    const ring = sanitizeRing(points);
+    if (ring.length < 3) return;
+    const ccw = ensureCCW(ring);
     const verts = ccw.map((p) => new THREE.Vector3(p.x, yLevel, -p.y));
     verts.push(verts[0].clone()); // close loop
     const lineGeo = new THREE.BufferGeometry().setFromPoints(verts);
@@ -256,6 +302,7 @@ export function createScene3D(containerEl) {
         color,
         dashSize: 1.5,
         gapSize: 1.0,
+        scale: 1,
       });
       line = new THREE.Line(lineGeo, mat);
       line.computeLineDistances();
@@ -269,61 +316,84 @@ export function createScene3D(containerEl) {
   function update(calc, selectedDesign) {
     disposeGroup(contentGroup);
 
-    if (!calc || !calc.valid || calc.localPts.length < 3) {
+    const plotRing = sanitizeRing(calc?.localPts);
+    if (!calc || plotRing.length < 3) {
       return;
     }
 
-    const plotBounds = getBounds2D(calc.localPts);
+    const plotBounds = getBounds2D(plotRing);
+    if (
+      !Number.isFinite(plotBounds.minX) ||
+      !Number.isFinite(plotBounds.maxX) ||
+      !Number.isFinite(plotBounds.minY) ||
+      !Number.isFinite(plotBounds.maxY)
+    ) {
+      return;
+    }
+
+    const isSelfIntersecting = Boolean(calc.isSelfIntersecting);
+    const roadW = safeRoadWidth(calc.roadWidth);
+    const plotCenterX = (plotBounds.minX + plotBounds.maxX) / 2;
+    const plotCenterZ = -(plotBounds.minY + plotBounds.maxY) / 2;
 
     // 1. Road strip along the front (south) edge
-    addRoadStrip(contentGroup, plotBounds, calc.roadWidth);
+    addRoadStrip(contentGroup, plotBounds, roadW);
 
-    // 2. Plot ground polygon shape
-    const plotShape = createShapeFromPoints(calc.localPts);
+    // 2. Plot ground polygon shape + solid outline (red/amber warning if self-intersecting)
+    const plotShape = createShapeFromPoints(plotRing);
     const plotGeo = new THREE.ShapeGeometry(plotShape);
     plotGeo.rotateX(-Math.PI / 2);
     const plotMat = new THREE.MeshStandardMaterial({
-      color: 0xdce7f4,
+      color: isSelfIntersecting ? PLOT_INVALID_FILL_COLOR : PLOT_FILL_COLOR,
       roughness: 0.9,
       metalness: 0.0,
+      side: isSelfIntersecting ? THREE.DoubleSide : THREE.FrontSide,
     });
     const plotMesh = new THREE.Mesh(plotGeo, plotMat);
     plotMesh.position.y = 0.03;
     plotMesh.receiveShadow = true;
     contentGroup.add(plotMesh);
 
-    addPolygonOutline(contentGroup, calc.localPts, 0.055, 0x1d4e89);
+    addPolygonOutline(
+      contentGroup,
+      plotRing,
+      0.055,
+      isSelfIntersecting ? PLOT_INVALID_OUTLINE_COLOR : PLOT_OUTLINE_COLOR,
+    );
 
-    // 3. Approximate setback envelope outline
-    if (calc.envelopePts && calc.envelopePts.length >= 3) {
-      addPolygonOutline(contentGroup, calc.envelopePts, 0.08, 0xb05a3a, { dashed: true });
+    // 3. Approximate setback envelope outline (dashed)
+    const envRing = sanitizeRing(calc.envelopePts);
+    if (envRing.length >= 3) {
+      addPolygonOutline(contentGroup, envRing, 0.08, ENVELOPE_OUTLINE_COLOR, { dashed: true });
     }
 
     // 4. Surrounding context buildings (deterministic, grey, context only)
-    addContextBuildings(contentGroup, plotBounds, calc.roadWidth);
+    addContextBuildings(contentGroup, plotBounds, roadW);
 
-    // 5. Extrude selected design building
-    if (
-      selectedDesign &&
-      selectedDesign.valid &&
-      selectedDesign.footprint > 0.01 &&
-      selectedDesign.height > 0.01 &&
-      calc.envelopeArea > 0.01 &&
-      calc.envelopePts.length >= 3
-    ) {
-      const footprintScale = Math.sqrt(selectedDesign.footprint / calc.envelopeArea);
-      const envCenter = calc.envelopeCenter ?? computeCentroid2D(calc.envelopePts);
-      const bldgPts = scalePolygon(calc.envelopePts, footprintScale, envCenter);
-      const bldgShape = createShapeFromPoints(bldgPts);
+    // 5. Extrude selected design directly from selectedDesign.buildingPts
+    const bldgRing = sanitizeRing(selectedDesign?.buildingPts);
+    const bldgHeight = Number(selectedDesign?.height);
+    const canRenderBuilding = Boolean(
+      calc.valid &&
+        !isSelfIntersecting &&
+        selectedDesign &&
+        selectedDesign.valid !== false &&
+        bldgRing.length >= 3 &&
+        Number.isFinite(bldgHeight) &&
+        bldgHeight > 0.01,
+    );
+
+    if (canRenderBuilding) {
+      const bldgShape = createShapeFromPoints(bldgRing);
 
       const extrudeGeo = new THREE.ExtrudeGeometry(bldgShape, {
-        depth: selectedDesign.height,
+        depth: bldgHeight,
         bevelEnabled: false,
       });
       extrudeGeo.rotateX(-Math.PI / 2);
 
       const facadeMat = new THREE.MeshStandardMaterial({
-        color: selectedDesign.color,
+        color: selectedDesign.color ?? 0x4676ab,
         roughness: 0.45,
         metalness: 0.08,
       });
@@ -334,7 +404,7 @@ export function createScene3D(containerEl) {
       });
 
       const buildingMesh = new THREE.Mesh(extrudeGeo, [roofMat, facadeMat]);
-      buildingMesh.position.y = 0.04;
+      buildingMesh.position.y = BASE_Y;
       buildingMesh.castShadow = true;
       buildingMesh.receiveShadow = true;
       contentGroup.add(buildingMesh);
@@ -347,22 +417,33 @@ export function createScene3D(containerEl) {
         opacity: 0.45,
       });
       const bldgEdges = new THREE.LineSegments(bldgEdgesGeo, bldgEdgesMat);
-      bldgEdges.position.y = 0.04;
+      bldgEdges.position.y = BASE_Y;
       contentGroup.add(bldgEdges);
 
-      // Floor lines at each floor height
+      // Horizontal floor lines at each calc.floorHeight
       const floorLinePts = [];
-      const ccwBldg = ensureCCW(bldgPts);
-      const floorCount = selectedDesign.floors;
-      const floorH = calc.floorHeight;
+      const ccwBldg = ensureCCW(bldgRing);
+      const floorH = Number(calc.floorHeight);
+      const floorCount = Number(selectedDesign.floors);
 
-      for (let f = 1; f < floorCount; f++) {
-        const y = 0.04 + f * floorH;
-        for (let i = 0; i < ccwBldg.length; i++) {
-          const a = ccwBldg[i];
-          const b = ccwBldg[(i + 1) % ccwBldg.length];
-          floorLinePts.push(new THREE.Vector3(a.x, y, -a.y));
-          floorLinePts.push(new THREE.Vector3(b.x, y, -b.y));
+      if (
+        Number.isFinite(floorH) &&
+        floorH > 0.01 &&
+        Number.isFinite(floorCount) &&
+        floorCount > 1
+      ) {
+        const maxLines = Math.min(
+          Math.floor(floorCount) - 1,
+          Math.floor((bldgHeight - 1e-3) / floorH),
+        );
+        for (let f = 1; f <= maxLines; f++) {
+          const y = BASE_Y + f * floorH;
+          for (let i = 0; i < ccwBldg.length; i++) {
+            const a = ccwBldg[i];
+            const b = ccwBldg[(i + 1) % ccwBldg.length];
+            floorLinePts.push(new THREE.Vector3(a.x, y, -a.y));
+            floorLinePts.push(new THREE.Vector3(b.x, y, -b.y));
+          }
         }
       }
 
@@ -379,26 +460,31 @@ export function createScene3D(containerEl) {
 
       // Frame camera once on first valid render so user orbits freely after
       if (!hasFramedOnce) {
-        const targetY = Math.max(6, selectedDesign.height * 0.42);
-        const dist = Math.max(68, plotBounds.width * 1.65, selectedDesign.height * 2.25);
-        controls.target.set(0, targetY, 4);
-        camera.position.set(dist * 0.72, dist * 0.62, dist * 0.92);
+        const targetY = Math.max(6, bldgHeight * 0.42);
+        const dist = Math.max(68, plotBounds.width * 1.65, bldgHeight * 2.25);
+        controls.target.set(plotCenterX, targetY, plotCenterZ + 4);
+        camera.position.set(
+          plotCenterX + dist * 0.72,
+          dist * 0.62,
+          plotCenterZ + dist * 0.92,
+        );
         controls.update();
         hasFramedOnce = true;
       }
     } else if (!hasFramedOnce) {
-      controls.target.set(0, 2, 2);
-      camera.position.set(52, 42, 62);
+      controls.target.set(plotCenterX, 2, plotCenterZ + 2);
+      camera.position.set(plotCenterX + 52, 42, plotCenterZ + 62);
       controls.update();
       hasFramedOnce = true;
     }
 
     // Dynamically adjust shadow camera frustum to comfortably cover tall designs or large plots
+    const safeH = Number.isFinite(bldgHeight) && bldgHeight > 0 ? bldgHeight : 20;
     const maxDim = Math.max(
       90,
       plotBounds.width * 1.8,
       plotBounds.depth * 1.8,
-      (selectedDesign?.height || 20) * 1.6,
+      safeH * 1.6,
     );
     dirLight.shadow.camera.left = -maxDim;
     dirLight.shadow.camera.right = maxDim;
@@ -431,11 +517,25 @@ export function createScene3D(containerEl) {
   return {
     update,
     destroy: () => {
-      if (animFrameId !== null) cancelAnimationFrame(animFrameId);
+      if (animFrameId !== null) {
+        cancelAnimationFrame(animFrameId);
+        animFrameId = null;
+      }
       resizeObserver.disconnect();
       disposeGroup(contentGroup);
       groundGeo.dispose();
       groundMat.dispose();
+      if (gridHelper.geometry) gridHelper.geometry.dispose();
+      if (Array.isArray(gridHelper.material)) {
+        gridHelper.material.forEach((m) => m && m.dispose());
+      } else if (gridHelper.material) {
+        gridHelper.material.dispose();
+      }
+      if (dirLight.shadow && dirLight.shadow.map) {
+        dirLight.shadow.map.dispose();
+      }
+      if (typeof dirLight.dispose === 'function') dirLight.dispose();
+      if (typeof hemiLight.dispose === 'function') hemiLight.dispose();
       controls.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === containerEl) {

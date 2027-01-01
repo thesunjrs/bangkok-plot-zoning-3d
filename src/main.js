@@ -1,30 +1,32 @@
 import './style.css';
-import { getSamplePlot } from './geometry.js';
 import {
   ZONE_PRESETS,
-  calculateZoning,
+  calcZoning,
   formatOneDecimal,
-  generateDesigns,
-} from './zoning.js';
-import { createMapView } from './mapView.js';
+  getSamplePlot,
+} from './calc.js';
+import { createMapView } from './map.js';
 import { createScene3D } from './scene3d.js';
 
-// Application state
+// Single source of truth state matching the addendum contract
 const state = {
-  plotLatLngs: getSamplePlot(),
-  selectedDesignId: 'B',
-  inputs: {
-    zonePreset: 'mid-rise',
-    roadWidth: 12,
-    buildingType: 'mixed',
-    far: 4,
-    osr: 10,
-    setbackFront: 6,
-    setbackSide: 3,
-    setbackRear: 3,
-    maxHeight: '',
+  polygonLatLngs: getSamplePlot(),
+  zone: 'mid-rise',
+  roadWidth: 12,
+  buildingType: 'mixed',
+  far: 4,
+  osr: 10,
+  setbacks: {
+    front: 6,
+    side: 3,
+    rear: 3,
   },
+  maxHeight: '',
 };
+
+// UI-only selection state
+let selectedDesignId = 'B';
+let wasSelfIntersecting = false;
 
 // DOM references
 const el = {
@@ -37,7 +39,9 @@ const el = {
   setbackSide: document.getElementById('setback-side'),
   setbackRear: document.getElementById('setback-rear'),
   maxHeight: document.getElementById('max-height'),
+  inputHint: document.getElementById('input-hint'),
 
+  inlineWarnings: document.getElementById('inline-warnings'),
   resultsEmpty: document.getElementById('results-empty'),
   resultsGrid: document.getElementById('results-grid'),
   resultsStatus: document.getElementById('results-status'),
@@ -71,16 +75,17 @@ const el = {
 
 function setHint(message, mode = 'normal') {
   el.mapHint.textContent = message;
-  el.mapHint.classList.remove('is-drawing', 'is-warning');
+  el.mapHint.classList.remove('is-drawing', 'is-warning', 'is-error');
   if (mode === 'drawing') el.mapHint.classList.add('is-drawing');
   if (mode === 'warning') el.mapHint.classList.add('is-warning');
+  if (mode === 'error') el.mapHint.classList.add('is-error');
 }
 
-// Initialize Map & 3D scene
+// Initialize Leaflet map and Three.js scene
 const mapView = createMapView(el.mapContainer, {
   onPlotChange(nextLatLngs) {
-    state.plotLatLngs = nextLatLngs;
-    updateAll();
+    state.polygonLatLngs = nextLatLngs;
+    render();
   },
   onDrawModeChange(isDrawing) {
     el.btnDraw.textContent = isDrawing ? 'Finish drawing' : 'Draw new plot';
@@ -91,13 +96,45 @@ const mapView = createMapView(el.mapContainer, {
 
 const scene3D = createScene3D(el.threeContainer);
 
-// Render results, cards, envelope, and 3D scene
+function renderWarnings(calc) {
+  const warnings = Array.isArray(calc.warnings) ? calc.warnings : [];
+
+  // Show clamped-input warnings directly under inputs
+  const clampWarnings = warnings.filter((msg) => /clamped|negative|invalid|ignored/i.test(msg));
+  if (clampWarnings.length > 0) {
+    el.inputHint.hidden = false;
+    el.inputHint.textContent = clampWarnings.join(' ');
+  } else {
+    el.inputHint.hidden = true;
+    el.inputHint.textContent = '';
+  }
+
+  // Show all active warnings in the Zoning Results alert container
+  if (warnings.length === 0) {
+    el.inlineWarnings.hidden = true;
+    el.inlineWarnings.innerHTML = '';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const msg of warnings) {
+    const item = document.createElement('div');
+    const isError = /self-intersecting|exceeds|lower than 1 floor|no buildable envelope/i.test(msg);
+    item.className = `warning-item${isError ? ' is-error' : ''}`;
+    item.textContent = msg;
+    frag.appendChild(item);
+  }
+  el.inlineWarnings.innerHTML = '';
+  el.inlineWarnings.appendChild(frag);
+  el.inlineWarnings.hidden = false;
+}
+
 function renderResults(calc) {
-  el.btnUndo.disabled = state.plotLatLngs.length === 0;
+  el.btnUndo.disabled = state.polygonLatLngs.length === 0;
 
   if (!calc.valid) {
     el.mapAreaReadout.textContent =
-      state.plotLatLngs.length > 0 ? `${state.plotLatLngs.length}/3 pts` : '—';
+      state.polygonLatLngs.length > 0 ? `${state.polygonLatLngs.length}/3 pts` : '—';
     el.resultsEmpty.hidden = false;
     el.resultsGrid.hidden = true;
     el.resultsStatus.textContent = 'Needs 3+ pts';
@@ -106,17 +143,17 @@ function renderResults(calc) {
 
   el.resultsEmpty.hidden = true;
   el.resultsGrid.hidden = false;
-  el.resultsStatus.textContent = 'Live';
+  el.resultsStatus.textContent = calc.isSelfIntersecting ? 'Self-intersecting' : 'Live';
 
   const areaText = `${formatOneDecimal(calc.plotArea)} m²`;
   el.mapAreaReadout.textContent = areaText;
   el.resPlotArea.textContent = areaText;
-  el.resMaxGfa.textContent = `${formatOneDecimal(calc.maxGfa)} m²`;
+  el.resMaxGfa.textContent = `${formatOneDecimal(calc.maxGFA)} m²`;
   el.resOsr.textContent = `${formatOneDecimal(calc.requiredOpenSpace)} m²`;
   el.resEnvelopeArea.textContent = `${formatOneDecimal(calc.envelopeArea)} m²`;
   el.resMaxFootprint.textContent = `${formatOneDecimal(calc.maxFootprint)} m²`;
   el.resHeightLimit.textContent = `${formatOneDecimal(calc.heightLimit)} m`;
-  el.resBindingRule.textContent = `Binding: ${calc.bindingRuleLabel}`;
+  el.resBindingRule.textContent = `Binding: ${calc.bindingHeightRule}`;
   el.resMaxFloors.textContent = `${calc.maxFloors} floors`;
   el.resFloorHeightNote.textContent = `${calc.buildingTypeLabel} floor height: ${formatOneDecimal(calc.floorHeight)} m`;
 }
@@ -125,7 +162,7 @@ function renderDesignCards(designs) {
   const frag = document.createDocumentFragment();
 
   for (const d of designs) {
-    const isSelected = d.id === state.selectedDesignId;
+    const isSelected = d.id === selectedDesignId;
     const card = document.createElement('button');
     card.type = 'button';
     card.className = `design-card${isSelected ? ' is-selected' : ''}`;
@@ -185,8 +222,8 @@ function renderDesignCards(designs) {
     `;
 
     card.addEventListener('click', () => {
-      state.selectedDesignId = d.id;
-      updateAll();
+      selectedDesignId = d.id;
+      render();
     });
 
     frag.appendChild(card);
@@ -196,10 +233,19 @@ function renderDesignCards(designs) {
   el.designCards.appendChild(frag);
 }
 
-function renderOverlay(selectedDesign) {
+function renderOverlay(selectedDesign, calc) {
   if (!selectedDesign || !selectedDesign.valid) {
     el.overlayDesignName.textContent = 'No plot drawn';
     el.overlayUtilisation.textContent = '—';
+    el.overlayFloors.textContent = '—';
+    el.overlayHeight.textContent = '—';
+    el.overlayGfa.textContent = '—';
+    return;
+  }
+
+  if (calc.isSelfIntersecting) {
+    el.overlayDesignName.textContent = 'Self-intersecting plot';
+    el.overlayUtilisation.textContent = 'Fix edges';
     el.overlayFloors.textContent = '—';
     el.overlayHeight.textContent = '—';
     el.overlayGfa.textContent = '—';
@@ -213,55 +259,80 @@ function renderOverlay(selectedDesign) {
   el.overlayGfa.textContent = `${formatOneDecimal(selectedDesign.gfa)} m²`;
 }
 
-function updateAll() {
-  const calc = calculateZoning(state.plotLatLngs, state.inputs);
-  const designs = generateDesigns(calc);
+// Single unidirectional render pass: state -> calcZoning -> UI + Map + 3D
+function render() {
+  const calc = calcZoning(state);
   const selectedDesign =
-    designs.find((d) => d.id === state.selectedDesignId) || designs[0];
+    calc.designs.find((d) => d.id === selectedDesignId) || calc.designs[0];
 
+  renderWarnings(calc);
   renderResults(calc);
-  renderDesignCards(designs);
-  renderOverlay(selectedDesign);
-  mapView.setEnvelope(calc.envelopeLatLngs);
+  renderDesignCards(calc.designs);
+  renderOverlay(selectedDesign, calc);
+
+  mapView.setPlotStyle({ selfIntersecting: calc.isSelfIntersecting });
+  mapView.setEnvelope(calc.isSelfIntersecting ? [] : calc.envelopeLatLngs);
+  if (calc.isSelfIntersecting) {
+    setHint('Self-intersecting polygon detected: edges cross. Drag markers to fix.', 'error');
+    wasSelfIntersecting = true;
+  } else if (wasSelfIntersecting) {
+    wasSelfIntersecting = false;
+    if (mapView.isDrawingMode()) {
+      setHint(
+        `Draw mode active (${state.polygonLatLngs.length} points). Click to add more or click "Finish drawing".`,
+        'drawing',
+      );
+    } else if (state.polygonLatLngs.length >= 3) {
+      setHint('Drag markers to edit plot. Right-click a marker to delete (min 3 points).', 'normal');
+    }
+  }
+
   scene3D.update(calc, selectedDesign);
 }
 
-// Wire form inputs
+// Wire form inputs (mutate state -> render)
 el.zonePreset.addEventListener('change', () => {
   const presetKey = el.zonePreset.value;
-  state.inputs.zonePreset = presetKey;
+  state.zone = presetKey;
   const preset = ZONE_PRESETS[presetKey];
   if (preset && presetKey !== 'custom') {
-    state.inputs.far = preset.far;
-    state.inputs.osr = preset.osr;
+    state.far = preset.far;
+    state.osr = preset.osr;
     el.far.value = String(preset.far);
     el.osr.value = String(preset.osr);
   }
-  updateAll();
+  render();
 });
 
-function bindNumericInput(inputEl, key, { switchPresetToCustom = false } = {}) {
+function bindTopLevelInput(inputEl, key, { switchPresetToCustom = false } = {}) {
   inputEl.addEventListener('input', () => {
-    state.inputs[key] = inputEl.value;
-    if (switchPresetToCustom && state.inputs.zonePreset !== 'custom') {
-      state.inputs.zonePreset = 'custom';
+    state[key] = inputEl.value;
+    if (switchPresetToCustom && state.zone !== 'custom') {
+      state.zone = 'custom';
       el.zonePreset.value = 'custom';
     }
-    updateAll();
+    render();
   });
 }
 
-bindNumericInput(el.roadWidth, 'roadWidth');
-bindNumericInput(el.far, 'far', { switchPresetToCustom: true });
-bindNumericInput(el.osr, 'osr', { switchPresetToCustom: true });
-bindNumericInput(el.setbackFront, 'setbackFront');
-bindNumericInput(el.setbackSide, 'setbackSide');
-bindNumericInput(el.setbackRear, 'setbackRear');
-bindNumericInput(el.maxHeight, 'maxHeight');
+function bindSetbackInput(inputEl, edge) {
+  inputEl.addEventListener('input', () => {
+    state.setbacks[edge] = inputEl.value;
+    render();
+  });
+}
+
+bindTopLevelInput(el.roadWidth, 'roadWidth');
+bindTopLevelInput(el.far, 'far', { switchPresetToCustom: true });
+bindTopLevelInput(el.osr, 'osr', { switchPresetToCustom: true });
+bindSetbackInput(el.setbackFront, 'front');
+bindSetbackInput(el.setbackSide, 'side');
+bindSetbackInput(el.setbackRear, 'rear');
+bindTopLevelInput(el.maxHeight, 'maxHeight');
 
 el.buildingType.addEventListener('change', () => {
-  state.inputs.buildingType = el.buildingType.value;
-  updateAll();
+  state.buildingType = el.buildingType.value;
+  render();
 });
 
 // Wire map toolbar buttons
@@ -284,12 +355,12 @@ el.btnClear.addEventListener('click', () => {
 el.btnReset.addEventListener('click', () => {
   mapView.setDrawingMode(false);
   const sample = getSamplePlot();
-  state.plotLatLngs = sample;
+  state.polygonLatLngs = sample;
   mapView.setPoints(sample, { fit: true });
   setHint('Sample 40 m × 30 m plot loaded. Drag markers to edit or right-click to delete.', 'normal');
-  updateAll();
+  render();
 });
 
-// Initial load: sample plot centered near Sukhumvit so everything renders immediately
-mapView.setPoints(state.plotLatLngs, { fit: true });
-updateAll();
+// Initial load: sample plot centered near Sukhumvit
+mapView.setPoints(state.polygonLatLngs, { fit: true });
+render();

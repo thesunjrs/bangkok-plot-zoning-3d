@@ -22,6 +22,14 @@ An interactive Vite + vanilla JavaScript web application for drawing or editing 
   - Properly disposes previous Three.js geometries and materials on every redraw.
 - **Clean Responsive Light UI**: Professional flat design (no gradients) suitable for laptop and narrower screens.
 
+## Architecture & Modules
+
+- **`src/calc.js`** — Pure zoning engine and 2D/geographic geometry helpers (zero DOM, zero Leaflet/Three.js imports). Exports `calcZoning(state)` as the single source of truth returning plot metrics, height rule, warnings, and `designs[]` with pre-scaled `buildingPts` and live pass/fail `checks[]`.
+- **`src/map.js`** — Interactive Leaflet map (`leaflet/dist/leaflet.css` imported in code), live draw/drag/right-click-delete editing, and self-intersecting plot visual warning styling.
+- **`src/scene3d.js`** — Three.js + `OrbitControls` viewport rendering directly from `calcZoning(state)` outputs with full geometry/material disposal on redraw.
+- **`src/main.js`** — Owns the single `state` object and unidirectional `state → calcZoning(state) → render()` loop across inputs, results, design cards, map overlays, and 3D scene.
+- **`index.html` & `src/style.css`** — Clean, flat, light responsive UI (no gradients) with inline warning banners and alert states.
+
 ## How to Run
 
 ```bash
