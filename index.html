@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bangkok Plot Zoning 3D Tool</title>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="app-header">
+        <div class="header-brand">
+          <h1>Bangkok Plot Zoning 3D Tool</h1>
+          <p class="header-subtitle">
+            Draw a Bangkok plot. See what zoning allows. Compare fitting designs in 3D.
+          </p>
+        </div>
+        <div class="header-meta">
+          <span class="badge-chip">Sukhumvit Area · 13.737°N, 100.560°E</span>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <aside class="side-panel" aria-label="Zoning controls and results">
+          <section class="panel-section">
+            <div class="section-head">
+              <h2>Zoning Inputs</h2>
+              <span class="section-note">Instant update</span>
+            </div>
+
+            <div class="field-group">
+              <label for="zone-preset">Zone preset</label>
+              <select id="zone-preset">
+                <option value="low-rise">Low-rise preset</option>
+                <option value="mid-rise" selected>Mid-rise preset</option>
+                <option value="high-rise">High-rise preset</option>
+                <option value="custom">Custom</option>
+              </select>
+              <p class="field-help">
+                Presets set FAR/OSR defaults only — illustrative, editable, not claimed as exact law.
+              </p>
+            </div>
+
+            <div class="field-row">
+              <div class="field-group">
+                <label for="road-width">Road width (m)</label>
+                <input id="road-width" type="number" min="1" max="100" step="0.5" value="12" />
+              </div>
+              <div class="field-group">
+                <label for="building-type">Building type</label>
+                <select id="building-type">
+                  <option value="residential">Residential (3.0 m)</option>
+                  <option value="commercial">Commercial (3.6 m)</option>
+                  <option value="mixed" selected>Mixed use (3.3 m)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <div class="field-group">
+                <label for="input-far">FAR</label>
+                <input id="input-far" type="number" min="0.1" max="30" step="0.1" value="4" />
+              </div>
+              <div class="field-group">
+                <label for="input-osr">OSR (%)</label>
+                <input id="input-osr" type="number" min="0" max="100" step="0.5" value="10" />
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Setbacks (m)</span>
+              <div class="field-row-3">
+                <div class="sub-field">
+                  <label for="setback-front">Front</label>
+                  <input id="setback-front" type="number" min="0" max="50" step="0.5" value="6" />
+                </div>
+                <div class="sub-field">
+                  <label for="setback-side">Side</label>
+                  <input id="setback-side" type="number" min="0" max="50" step="0.5" value="3" />
+                </div>
+                <div class="sub-field">
+                  <label for="setback-rear">Rear</label>
+                  <input id="setback-rear" type="number" min="0" max="50" step="0.5" value="3" />
+                </div>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="max-height">Optional max height (m)</label>
+              <input
+                id="max-height"
+                type="number"
+                min="1"
+                max="500"
+                step="1"
+                placeholder="Blank = none"
+              />
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-head">
+              <h2>Zoning Results</h2>
+              <span id="results-status" class="section-note">Live</span>
+            </div>
+
+            <div id="results-empty" class="empty-callout" hidden>
+              Draw at least 3 points on the map or click <strong>Reset sample</strong> to calculate zoning limits.
+            </div>
+
+            <div id="results-grid" class="metrics-grid">
+              <div class="metric-card">
+                <span class="metric-label">Plot area</span>
+                <span id="res-plot-area" class="metric-value">—</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Max floor area (GFA)</span>
+                <span id="res-max-gfa" class="metric-value">—</span>
+              </div>
+              <div class="metric-card metric-wide">
+                <div class="metric-row-top">
+                  <span class="metric-label">Required open space</span>
+                  <span id="res-osr" class="metric-value">—</span>
+                </div>
+                <span class="metric-sub">OSR is % of floor area (max GFA), not plot area.</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Envelope area</span>
+                <span id="res-envelope-area" class="metric-value">—</span>
+                <span class="metric-sub">Approximate envelope</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Max footprint</span>
+                <span id="res-max-footprint" class="metric-value">—</span>
+                <span class="metric-sub">min(env, plot − OSR)</span>
+              </div>
+              <div class="metric-card metric-wide">
+                <div class="metric-row-top">
+                  <span class="metric-label">Height limit</span>
+                  <span id="res-height-limit" class="metric-value">—</span>
+                </div>
+                <span id="res-binding-rule" class="binding-pill">—</span>
+              </div>
+              <div class="metric-card metric-wide">
+                <div class="metric-row-top">
+                  <span class="metric-label">Max floors</span>
+                  <span id="res-max-floors" class="metric-value">—</span>
+                </div>
+                <span id="res-floor-height-note" class="metric-sub">Floor height: 3.3 m</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-head">
+              <h2>Design Options</h2>
+              <span class="section-note">Click to inspect in 3D</span>
+            </div>
+            <div id="design-cards" class="design-list"></div>
+          </section>
+
+          <section class="panel-section assumptions-box" aria-label="Assumptions">
+            <h2>Assumptions &amp; Limitations</h2>
+            <ul>
+              <li>Assumes the 2013 Bangkok comprehensive plan is still in force.</li>
+              <li>OSR is calculated as a % of max floor area (GFA), not plot area.</li>
+              <li>Height limit is capped at 2× distance to opposite road boundary (road width + front setback).</li>
+              <li>If road width is under 10 m, building height is also capped at 23 m.</li>
+              <li>Exact subzone FAR/OSR values are unverified; defaults are illustrative and editable.</li>
+              <li>Setback envelope is approximate (scaled uniformly toward the plot centroid using average setback).</li>
+            </ul>
+          </section>
+        </aside>
+
+        <section class="visual-stage" aria-label="Map and 3D viewport">
+          <div class="viewport-card map-card">
+            <div class="viewport-toolbar">
+              <div class="toolbar-actions">
+                <button id="btn-draw" type="button" class="btn btn-primary">Draw new plot</button>
+                <button id="btn-undo" type="button" class="btn">Undo point</button>
+                <button id="btn-clear" type="button" class="btn">Clear</button>
+                <button id="btn-reset" type="button" class="btn">Reset sample</button>
+              </div>
+              <div class="toolbar-readout">
+                <span class="readout-label">Plot area</span>
+                <strong id="map-area-readout">—</strong>
+              </div>
+            </div>
+            <div id="map-hint" class="map-hint" role="status" aria-live="polite">
+              Drag markers to edit plot. Right-click a marker to delete (min 3 points).
+            </div>
+            <div id="leaflet-map" class="map-canvas"></div>
+          </div>
+
+          <div class="viewport-card viewer-card">
+            <div id="three-container" class="three-canvas"></div>
+            <div class="viewer-overlay viewer-stats" aria-live="polite">
+              <div class="overlay-title-row">
+                <span id="overlay-design-name" class="overlay-design-name">B Balanced</span>
+                <span id="overlay-utilisation" class="overlay-chip">—</span>
+              </div>
+              <div class="overlay-metrics">
+                <div>
+                  <span class="overlay-label">Floors</span>
+                  <strong id="overlay-floors">—</strong>
+                </div>
+                <div>
+                  <span class="overlay-label">Height</span>
+                  <strong id="overlay-height">—</strong>
+                </div>
+                <div>
+                  <span class="overlay-label">GFA</span>
+                  <strong id="overlay-gfa">—</strong>
+                </div>
+              </div>
+            </div>
+            <div class="viewer-overlay viewer-legend">
+              <span class="legend-item"><i class="swatch swatch-plot"></i>Plot</span>
+              <span class="legend-item"><i class="swatch swatch-env"></i>Approx. envelope</span>
+              <span class="legend-item"><i class="swatch swatch-road"></i>Front road (south edge)</span>
+              <span class="legend-item"><i class="swatch swatch-context"></i>Context only</span>
+              <span class="legend-hint">Drag to orbit · Scroll to zoom</span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
