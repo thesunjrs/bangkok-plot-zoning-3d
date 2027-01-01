@@ -1,5 +1,8 @@
 # Bangkok Plot Zoning 3D Tool
 
+- **Live URL:** https://general-machines.vercel.app
+- **Repository:** https://github.com/thesunjrs/bangkok-plot-zoning-3d
+
 An interactive Vite + vanilla JavaScript web application for drawing or editing a land plot in Bangkok, computing illustrative zoning limits in real time, and comparing three fitting 3D massing designs side by side.
 
 ## Features
